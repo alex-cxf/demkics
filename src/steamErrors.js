@@ -2,7 +2,7 @@ import SteamUser from 'steam-user';
 
 const E = SteamUser.EResult;
 
-export const RELOGIN_HINT = 'Войдите заново: docker compose run --rm bot node src/login.js';
+export const RELOGIN_HINT = 'Войдите заново командой /botaccount.';
 
 /** Понятное объяснение ошибки входа в Steam. */
 export function explainSteamError(err) {

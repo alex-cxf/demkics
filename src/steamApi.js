@@ -10,9 +10,9 @@ export class SteamApiError extends Error {}
 function explainStatus(status) {
   switch (status) {
     case 403:
-      return 'Steam отказал в доступе (403): проверьте STEAM_API_KEY, MY_STEAM_ID64 и MY_AUTH_CODE. Если вы сбрасывали код аутентификации, вставьте новый.';
+      return 'Steam отказал в доступе к истории матчей (403): ключ Web API или код истории матчей не подходят. Если вы сбрасывали код — пришлите новый: /authcode';
     case 412:
-      return 'Steam не принял share-код (412): он не от этого аккаунта или слишком старый. Возьмите свежий share-код последнего матча.';
+      return 'Steam не принял код матча (412): он не с вашего аккаунта или слишком старый. Пришлите код свежего матча: /sharecode';
     case 429:
       return 'Слишком много запросов к Steam (429). Бот попробует позже.';
     case 500:
@@ -52,6 +52,41 @@ export async function getNextShareCode({ apiKey, steamId, authCode, knownCode, f
   const next = body?.result?.nextcode;
   if (!next || next === 'n/a') return null;
   return String(next);
+}
+
+async function steamGetJson(url, fetchImpl) {
+  let res;
+  try {
+    res = await fetchImpl(url, { signal: AbortSignal.timeout(20_000) });
+  } catch (err) {
+    throw new SteamApiError(`Не удалось связаться со Steam: ${err.message}`);
+  }
+  if (res.status === 401 || res.status === 403) throw new SteamApiError('Steam не принял ключ Web API. Проверьте, что скопировали его целиком.');
+  if (!res.ok) throw new SteamApiError(explainStatus(res.status));
+  try {
+    return await res.json();
+  } catch {
+    throw new SteamApiError('Steam вернул непонятный ответ.');
+  }
+}
+
+/** Ссылка вида steamcommunity.com/id/имя → SteamID64. */
+export async function resolveVanity({ apiKey, vanity, fetchImpl = fetch }) {
+  const url = new URL('https://api.steampowered.com/ISteamUser/ResolveVanityURL/v1/');
+  url.searchParams.set('key', apiKey);
+  url.searchParams.set('vanityurl', vanity);
+  const body = await steamGetJson(url, fetchImpl);
+  if (body?.response?.success !== 1 || !body.response.steamid) return null;
+  return String(body.response.steamid);
+}
+
+/** Имя профиля — заодно проверяет, что ключ API рабочий. */
+export async function getPersonaName({ apiKey, steamId, fetchImpl = fetch }) {
+  const url = new URL('https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/');
+  url.searchParams.set('key', apiKey);
+  url.searchParams.set('steamids', steamId);
+  const body = await steamGetJson(url, fetchImpl);
+  return body?.response?.players?.[0]?.personaname ?? null;
 }
 
 /** Все новые share-коды после knownCode (по порядку, от старых к новым). */

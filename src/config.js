@@ -1,4 +1,4 @@
-// Все настройки берутся из файла .env (см. .env.example).
+// Настройки из .env. Обязателен только TELEGRAM_BOT_TOKEN — всё остальное бот спросит в Telegram.
 import path from 'node:path';
 
 const env = process.env;
@@ -30,31 +30,26 @@ export function parseDays(value) {
 
 function trimmed(name, fallback = '') {
   const value = env[name];
-  return value === undefined ? fallback : String(value).trim();
+  return value === undefined || value === '' ? fallback : String(value).trim();
 }
 
 export const config = {
-  // Ваш основной аккаунт (только чтение истории матчей)
-  steamApiKey: trimmed('STEAM_API_KEY'),
-  mySteamId: trimmed('MY_STEAM_ID64'),
-  myAuthCode: trimmed('MY_AUTH_CODE'),
-  firstShareCode: trimmed('FIRST_SHARE_CODE'),
-
-  // Второй (бот-)аккаунт Steam: через него запрашиваются ссылки на демки
-  botUsername: trimmed('STEAM_BOT_USERNAME'),
-  botPassword: env.STEAM_BOT_PASSWORD ?? '',
-  botSharedSecret: trimmed('STEAM_BOT_SHARED_SECRET'),
-
-  // Telegram
   tgToken: trimmed('TELEGRAM_BOT_TOKEN'),
-  tgChatId: trimmed('TELEGRAM_CHAT_ID'),
 
-  // Google Диск через rclone
-  rcloneRemote: trimmed('RCLONE_REMOTE', 'gdrive'),
+  // Необязательные значения: если заданы в .env, бот не будет их спрашивать.
+  envOverrides: {
+    chatId: trimmed('TELEGRAM_CHAT_ID'),
+    apiKey: trimmed('STEAM_API_KEY'),
+    steamId: trimmed('MY_STEAM_ID64'),
+    authCode: trimmed('MY_AUTH_CODE'),
+    firstShareCode: trimmed('FIRST_SHARE_CODE'),
+    googleClientId: trimmed('GOOGLE_CLIENT_ID'),
+    googleClientSecret: trimmed('GOOGLE_CLIENT_SECRET'),
+  },
+
   driveFolder: trimmed('DRIVE_FOLDER', 'CS2 Demos'),
   driveLinkMode: trimmed('DRIVE_LINK_MODE', 'private').toLowerCase(),
 
-  // Расписание
   checkEveryMinutes: Math.max(2, Number(trimmed('CHECK_EVERY_MINUTES', '10')) || 10),
   checkDaysRaw: trimmed('CHECK_DAYS', 'fri,sat,sun'),
   timeZone: trimmed('TZ', 'Asia/Tashkent'),
@@ -66,6 +61,8 @@ config.tmpDir = path.join(config.dataDir, 'tmp');
 config.steamDataDir = path.join(config.dataDir, 'steam');
 config.stateFile = path.join(config.dataDir, 'state.json');
 
+// ── Проверка форматов ──
+
 // Valve использует алфавит без похожих символов (нет 0, 1, I, l, g).
 const SHARE_CODE_RE = /^CSGO(-[A-HJ-Za-fh-km-z2-9]{5}){5}$/;
 
@@ -73,38 +70,44 @@ export function isShareCode(code) {
   return SHARE_CODE_RE.test(String(code || '').trim());
 }
 
+/** Код аутентификации истории матчей: AAAA-AAAAA-AAAA */
+export function isAuthCode(code) {
+  return /^[A-Z0-9]{4}-[A-Z0-9]{5}-[A-Z0-9]{4}$/i.test(String(code || '').trim());
+}
+
+/** Ключ Steam Web API: 32 шестнадцатеричных символа */
+export function isApiKey(key) {
+  return /^[A-F0-9]{32}$/i.test(String(key || '').trim());
+}
+
+export function isSteamId64(id) {
+  return /^7656\d{13}$/.test(String(id || '').trim());
+}
+
 /**
- * Проверяет настройки. Возвращает список понятных сообщений об ошибках (пустой — всё хорошо).
- * scope: 'main' — всё для работы бота, 'login' — только для входа бот-аккаунта.
+ * Разбирает ссылку на профиль Steam или SteamID64.
+ * → { steamId } | { vanity } | null
  */
-export function validateConfig(scope = 'main') {
+export function parseSteamProfile(input) {
+  const text = String(input || '').trim();
+  if (isSteamId64(text)) return { steamId: text };
+  const profiles = text.match(/steamcommunity\.com\/profiles\/(7656\d{13})/i);
+  if (profiles) return { steamId: profiles[1] };
+  const vanity = text.match(/steamcommunity\.com\/id\/([A-Za-z0-9_-]{2,64})/i);
+  if (vanity) return { vanity: vanity[1] };
+  return null;
+}
+
+export function isGoogleClientId(id) {
+  return /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/i.test(String(id || '').trim());
+}
+
+/** Проблемы с .env, из-за которых бот не может стартовать. */
+export function validateConfig() {
   const problems = [];
-  const need = (key, value, hint) => {
-    if (!value) problems.push(`${key} не заполнен. ${hint}`);
-  };
-
-  if (scope === 'login') {
-    need('STEAM_BOT_USERNAME', config.botUsername, 'Логин второго (бот-)аккаунта Steam.');
-    need('STEAM_BOT_PASSWORD', config.botPassword, 'Пароль второго (бот-)аккаунта Steam.');
-    return problems;
-  }
-
-  need('STEAM_API_KEY', config.steamApiKey, 'Ключ Steam Web API (steamcommunity.com/dev/apikey).');
-  need('MY_STEAM_ID64', config.mySteamId, 'SteamID64 вашего основного аккаунта (17 цифр).');
-  need('MY_AUTH_CODE', config.myAuthCode, 'Код аутентификации истории матчей.');
-  need('FIRST_SHARE_CODE', config.firstShareCode, 'Share-код последнего сыгранного матча.');
-  need('TELEGRAM_BOT_TOKEN', config.tgToken, 'Токен бота от @BotFather.');
-  need('TELEGRAM_CHAT_ID', config.tgChatId, 'Ваш chat id (команда: node src/doctor.js покажет его).');
-
-  if (config.mySteamId && !/^7656\d{13}$/.test(config.mySteamId)) {
-    problems.push('MY_STEAM_ID64 должен состоять из 17 цифр и начинаться с 7656.');
-  }
-  if (config.firstShareCode && !isShareCode(config.firstShareCode)) {
-    problems.push('FIRST_SHARE_CODE должен выглядеть так: CSGO-xxxxx-xxxxx-xxxxx-xxxxx-xxxxx');
-  }
-  if (!['private', 'public'].includes(config.driveLinkMode)) {
-    problems.push('DRIVE_LINK_MODE может быть только private или public.');
-  }
+  if (!config.tgToken) problems.push('TELEGRAM_BOT_TOKEN не заполнен — это токен вашего бота от @BotFather.');
+  else if (!/^\d+:[A-Za-z0-9_-]{30,}$/.test(config.tgToken)) problems.push('TELEGRAM_BOT_TOKEN выглядит неправильно. Пример: 123456789:AAE…');
+  if (!['private', 'public'].includes(config.driveLinkMode)) problems.push('DRIVE_LINK_MODE может быть только private или public.');
   try {
     parseDays(config.checkDaysRaw);
   } catch (err) {

@@ -1,4 +1,4 @@
-// Telegram Bot API: отправка сообщений и простые команды (/check, /status, /id).
+// Telegram Bot API: отправка, удаление сообщений и приём входящих.
 import { config } from './config.js';
 import { log } from './log.js';
 
@@ -11,8 +11,8 @@ export function escapeHtml(text) {
     .replace(/>/g, '&gt;');
 }
 
-async function call(method, payload, { timeoutMs = 30_000, token = config.tgToken } = {}) {
-  const res = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
+async function call(method, payload, { timeoutMs = 30_000 } = {}) {
+  const res = await fetch(`https://api.telegram.org/bot${config.tgToken}/${method}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload ?? {}),
@@ -26,105 +26,62 @@ async function call(method, payload, { timeoutMs = 30_000, token = config.tgToke
   }
   if (!body.ok) {
     if (body.error_code === 401) throw new Error('Неверный TELEGRAM_BOT_TOKEN.');
-    if (body.error_code === 400 && /chat not found/i.test(body.description)) {
-      throw new Error('Telegram не знает этот чат: напишите своему боту /start и проверьте TELEGRAM_CHAT_ID.');
-    }
+    if (body.error_code === 409) throw new Error('Этот бот уже запущен в другом месте (две копии одновременно).');
     throw new Error(`Telegram: ${body.description}`);
   }
   return body.result;
 }
 
-export async function sendMessage(html, chatId = config.tgChatId) {
-  if (!config.tgToken || !chatId) {
-    log.warn('Telegram не настроен, сообщение не отправлено:', html.replace(/<[^>]+>/g, ''));
-    return;
+export async function sendMessage(html, chatId) {
+  if (!chatId) {
+    log.warn('Некому отправить сообщение (бот ещё не привязан к чату):', html.replace(/<[^>]+>/g, ''));
+    return null;
   }
-  // Telegram ограничивает сообщение 4096 символами.
   const text = html.length > 4000 ? `${html.slice(0, 3990)}…` : html;
-  for (let attempt = 1; attempt <= 3; attempt += 1) {
+  for (let attempt = 1; ; attempt += 1) {
     try {
-      await call('sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
-      return;
+      return await call('sendMessage', { chat_id: chatId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true } });
     } catch (err) {
-      if (attempt === 3) throw err;
+      if (attempt >= 3) throw err;
       await sleep(3000 * attempt);
     }
   }
 }
 
-export async function getMe(token = config.tgToken) {
-  return call('getMe', {}, { token });
-}
-
-/** Чаты, которые недавно писали боту (для поиска chat id). */
-export async function recentChats(token = config.tgToken) {
-  const updates = await call('getUpdates', { timeout: 0, allowed_updates: ['message'] }, { token });
-  const chats = new Map();
-  for (const u of updates) {
-    const chat = u.message?.chat;
-    if (chat) chats.set(String(chat.id), chat.username ? `@${chat.username}` : chat.first_name || chat.title || '');
+/** Удаляет сообщение (например, с паролем). Ошибки не критичны. */
+export async function deleteMessage(chatId, messageId) {
+  try {
+    await call('deleteMessage', { chat_id: chatId, message_id: messageId });
+    return true;
+  } catch (err) {
+    log.warn('Не удалось удалить сообщение:', err.message);
+    return false;
   }
-  return chats;
 }
 
-/**
- * Слушает команды. handlers: { check(), status() } — возвращают HTML-текст ответа.
- * Команды /check и /status принимаются только из вашего чата (TELEGRAM_CHAT_ID).
- */
-export function startCommandLoop(handlers) {
-  if (!config.tgToken) return;
+export async function getMe() {
+  return call('getMe', {});
+}
+
+/** Принимает входящие сообщения и передаёт их в onMessage(message). Работает бесконечно. */
+export function startPolling(onMessage) {
   let offset = 0;
-
-  const reply = (chatId, html) => sendMessage(html, chatId).catch((err) => log.warn('Telegram:', err.message));
-
-  const handle = async (msg) => {
-    const chatId = String(msg.chat.id);
-    const command = String(msg.text || '').trim().split(/\s+/)[0].split('@')[0].toLowerCase();
-    if (!command.startsWith('/')) return;
-
-    if (command === '/start' || command === '/id') {
-      const own = chatId === config.tgChatId;
-      await reply(
-        chatId,
-        own
-          ? '👋 Бот работает. Команды:\n/check — проверить новые матчи сейчас\n/status — состояние бота'
-          : `Ваш chat id: <code>${escapeHtml(chatId)}</code>\nВставьте его в .env в строку TELEGRAM_CHAT_ID и перезапустите бота.`,
-      );
-      return;
-    }
-    if (chatId !== config.tgChatId) return; // чужим не отвечаем
-
-    if (command === '/check') {
-      await reply(chatId, '🔎 Проверяю новые матчи…');
-      await reply(chatId, await handlers.check());
-    } else if (command === '/status') {
-      await reply(chatId, await handlers.status());
-    } else {
-      await reply(chatId, 'Команды: /check — проверить сейчас, /status — состояние.');
-    }
-  };
-
   (async () => {
-    // Пропускаем старые сообщения, накопившиеся пока бот был выключен.
-    try {
-      const old = await call('getUpdates', { offset: -1, timeout: 0 });
-      if (old.length) offset = old.at(-1).update_id + 1;
-    } catch (err) {
-      log.warn('Telegram:', err.message);
-    }
     for (;;) {
       try {
         // eslint-disable-next-line no-await-in-loop
         const updates = await call('getUpdates', { offset, timeout: 50, allowed_updates: ['message'] }, { timeoutMs: 65_000 });
         for (const u of updates) {
           offset = u.update_id + 1;
-          if (u.message?.text) {
-            // eslint-disable-next-line no-await-in-loop
-            await handle(u.message).catch((err) => log.error('Команда Telegram:', err.message));
-          }
+          const msg = u.message;
+          // Старые сообщения (пока бот был выключен) пропускаем, чтобы не выполнять устаревшие команды.
+          if (!msg?.text || msg.date * 1000 < Date.now() - 15 * 60_000) continue;
+          // По одному и по порядку; долгие шаги мастер запускает в фоне сам.
+          // eslint-disable-next-line no-await-in-loop
+          await Promise.resolve(onMessage(msg)).catch((err) => log.error('Обработка сообщения:', err.message));
         }
       } catch (err) {
-        log.warn('Telegram (команды):', err.message);
+        log.warn('Telegram:', err.message);
         // eslint-disable-next-line no-await-in-loop
         await sleep(10_000);
       }

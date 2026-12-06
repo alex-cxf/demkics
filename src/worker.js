@@ -2,14 +2,14 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
-import { readState, writeState } from './state.js';
+import { readState, writeState, settings, isSetupComplete } from './state.js';
 import { getAllNewShareCodes } from './steamApi.js';
 import { fetchMatches, matchIdFromShareCode } from './gc.js';
 import { summarizeMatch } from './matchInfo.js';
 import { downloadDemo, readMapName, buildDemoFileName, formatLocalDateTime, DemoNotFoundError } from './demo.js';
-import { uploadToDrive } from './drive.js';
+import { uploadFile, makePublic } from './googleDrive.js';
 import { sendMessage, escapeHtml } from './telegram.js';
-import { RELOGIN_HINT } from './steamErrors.js';
+import { describeDays } from './schedule.js';
 import { log } from './log.js';
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -17,6 +17,11 @@ const REPEAT_ERROR_AFTER = 6 * 60 * 60 * 1000; // одну и ту же ошиб
 const DEMO_KEPT_DAYS = 28; // Valve хранит ссылку на демку около месяца
 
 let running = false;
+
+async function notify(html) {
+  const { chatId } = settings(await readState());
+  return sendMessage(html, chatId);
+}
 
 function formatSize(bytes) {
   if (!bytes) return '';
@@ -50,7 +55,7 @@ async function reportError(state, text) {
     return;
   }
   log.error(text);
-  await sendMessage(`⚠️ ${escapeHtml(text)}`).catch((err) => log.error('Telegram:', err.message));
+  await notify(`⚠️ ${escapeHtml(text)}`).catch((err) => log.error('Telegram:', err.message));
 }
 
 async function clearError(state) {
@@ -62,7 +67,7 @@ async function clearError(state) {
 
 /** Обрабатывает один матч. Возвращает 'done' | 'retry' (попробовать в следующий раз). */
 async function processMatch(state, shareCode, match) {
-  const info = summarizeMatch(match, config.mySteamId);
+  const info = summarizeMatch(match, settings(await readState()).steamId);
   const ageMs = info.playedAt ? Date.now() - info.playedAt.getTime() : 0;
 
   if (state.processed.includes(info.matchId)) return 'done';
@@ -72,7 +77,7 @@ async function processMatch(state, shareCode, match) {
       log.info(`Матч ${info.matchId}: ссылки на демку пока нет, попробую позже.`);
       return 'retry';
     }
-    await sendMessage(`ℹ️ Для матча от ${info.playedAt ? formatLocalDateTime(info.playedAt, config.timeZone) : '?'} Valve не дала ссылку на демку — пропускаю.`);
+    await notify(`ℹ️ Для матча от ${info.playedAt ? formatLocalDateTime(info.playedAt, config.timeZone) : '?'} Valve не дала ссылку на демку — пропускаю.`);
     state.processed.push(info.matchId);
     return 'done';
   }
@@ -89,7 +94,7 @@ async function processMatch(state, shareCode, match) {
           log.info(`Матч ${info.matchId}: демка ещё не готова на сервере Valve, попробую позже.`);
           return 'retry';
         }
-        await sendMessage(`ℹ️ Демка матча от ${formatLocalDateTime(info.playedAt, config.timeZone)} уже удалена с серверов Valve — пропускаю.`);
+        await notify(`ℹ️ Демка матча от ${formatLocalDateTime(info.playedAt, config.timeZone)} уже удалена с серверов Valve — пропускаю.`);
         state.processed.push(info.matchId);
         return 'done';
       }
@@ -99,13 +104,15 @@ async function processMatch(state, shareCode, match) {
     const mapName = info.mapFromGc || (await readMapName(localPath).catch(() => null));
     const fileName = buildDemoFileName(info, mapName, config.timeZone);
     log.info(`Загружаю на Google Диск: ${fileName} (${formatSize(size)})…`);
-    const link = await uploadToDrive(localPath, fileName);
+    const uploaded = await uploadFile(localPath, fileName);
+    if (config.driveLinkMode === 'public') await makePublic(uploaded.id);
+    const { link } = uploaded;
 
     state.processed.push(info.matchId);
     state.lastUploadAt = Date.now();
     await writeState(state);
     log.info(`Готово: ${fileName}`);
-    await sendMessage(formatMatchMessage({ info, mapName, link, size })).catch((err) => log.error('Telegram:', err.message));
+    await notify(formatMatchMessage({ info, mapName, link, size })).catch((err) => log.error('Telegram:', err.message));
     return 'done';
   } finally {
     await fsp.rm(localPath, { force: true });
@@ -122,25 +129,23 @@ export async function runCheck({ manual = false } = {}) {
     state.lastCheckAt = Date.now();
     await writeState(state);
 
-    if (!state.refreshToken) {
-      await reportError(state, `Бот-аккаунт Steam ещё не вошёл. ${RELOGIN_HINT}`);
-      return '❌ Бот-аккаунт Steam не вошёл.';
-    }
+    if (!isSetupComplete(state)) return '⚙️ Настройка ещё не завершена — напишите боту /start.';
+    const s = settings(state);
 
     const firstRun = !state.lastShareCode;
-    const knownCode = state.lastShareCode || config.firstShareCode;
+    const knownCode = state.lastShareCode || s.firstShareCode;
     const newCodes = await getAllNewShareCodes({
-      apiKey: config.steamApiKey,
-      steamId: config.mySteamId,
-      authCode: config.myAuthCode,
+      apiKey: s.apiKey,
+      steamId: s.steamId,
+      authCode: s.authCode,
       knownCode,
     });
-    // При первом запуске обрабатываем и матч из FIRST_SHARE_CODE.
-    const queue = (firstRun ? [config.firstShareCode, ...newCodes] : newCodes).filter(
+    // При первом запуске обрабатываем и матч, с которого начали.
+    const queue = (firstRun ? [s.firstShareCode, ...newCodes] : newCodes).filter(
       (code) => !state.processed.includes(matchIdFromShareCode(code)),
     );
     if (firstRun && !queue.length) {
-      state.lastShareCode = newCodes.at(-1) || config.firstShareCode;
+      state.lastShareCode = newCodes.at(-1) || s.firstShareCode;
       await writeState(state);
     }
     if (!queue.length) {
@@ -151,9 +156,9 @@ export async function runCheck({ manual = false } = {}) {
 
     log.info(`Новых матчей: ${queue.length}. Запрашиваю ссылки на демки…`);
     const matches = await fetchMatches(queue, {
-      refreshToken: state.refreshToken,
+      refreshToken: s.steamRefreshToken,
       onNewRefreshToken: async (token) => {
-        state.refreshToken = token;
+        state.steam.refreshToken = token;
         await writeState(state);
       },
     });
@@ -189,13 +194,16 @@ export async function runCheck({ manual = false } = {}) {
 export async function statusText() {
   const state = await readState();
   const fmt = (ms) => (ms ? formatLocalDateTime(new Date(ms), config.timeZone) : 'ещё не было');
+  const s = settings(state);
   const lines = [
     '📋 <b>Состояние бота</b>',
+    `Настройка: ${isSetupComplete(state) ? 'завершена' : 'не завершена (/start)'}`,
     `Последняя проверка: ${fmt(state.lastCheckAt)}`,
     `Последняя загрузка: ${fmt(state.lastUploadAt)}`,
     `Загружено демок: ${state.processed.length}`,
-    `Вход бот-аккаунта Steam: ${state.refreshToken ? 'есть' : 'нет'}`,
-    `Проверяю: ${escapeHtml(config.checkDaysRaw)}, каждые ${config.checkEveryMinutes} мин`,
+    `Бот-аккаунт Steam: ${s.steamRefreshToken ? `вошёл${s.botUsername ? ` (${escapeHtml(s.botUsername)})` : ''}` : 'не вошёл'}`,
+    `Google Диск: ${s.googleRefreshToken ? 'подключён' : 'не подключён'}`,
+    `Проверяю: ${describeDays(config.checkDaysRaw)}, каждые ${config.checkEveryMinutes} мин`,
   ];
   if (state.lastError) lines.push(`Последняя ошибка: ${escapeHtml(state.lastError.text)}`);
   return lines.join('\n');

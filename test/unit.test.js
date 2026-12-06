@@ -2,31 +2,45 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.TZ = 'Asia/Tashkent';
-const { parseDays, isShareCode } = await import('../src/config.js');
+const { parseDays, isShareCode, isAuthCode, isApiKey, parseSteamProfile, isGoogleClientId } = await import('../src/config.js');
 const { extractMapName, buildDemoFileName, formatLocalDateTime } = await import('../src/demo.js');
 const { summarizeMatch, accountIdFromSteamId64 } = await import('../src/matchInfo.js');
 const { getAllNewShareCodes, getNextShareCode } = await import('../src/steamApi.js');
-const { isCheckDay } = await import('../src/schedule.js');
+const { isCheckDay, describeDays } = await import('../src/schedule.js');
 const { escapeHtml } = await import('../src/telegram.js');
 
-test('parseDays понимает разные записи', () => {
+test('parseDays и describeDays', () => {
   assert.deepEqual([...parseDays('fri,sat,sun')], ['fri', 'sat', 'sun']);
   assert.deepEqual([...parseDays('пт, сб')], ['fri', 'sat']);
   assert.equal(parseDays('all').size, 7);
   assert.throws(() => parseDays('friday,funday'), /funday/);
+  assert.equal(describeDays('fri,sat,sun'), 'пт, сб, вс');
+  assert.equal(describeDays('all'), 'каждый день');
 });
 
-test('isShareCode проверяет формат', () => {
+test('проверка форматов кодов', () => {
   assert.ok(isShareCode('CSGO-ZT42K-JxxxA-KxxxB-5xxxC-Oixxx'));
   assert.ok(!isShareCode('CSGO-ZT42K-Jxxxx'));
   assert.ok(!isShareCode('CSGO-0T42K-JxxxA-KxxxB-5xxxC-Oixxx'), 'ноль не входит в алфавит Valve');
+  assert.ok(isAuthCode('AB12-CD34E-FG56'));
+  assert.ok(!isAuthCode('AB12-CD34-FG56'));
+  assert.ok(isApiKey('0123456789ABCDEF0123456789abcdef'));
+  assert.ok(!isApiKey('0123456789ABCDEF'));
+  assert.ok(isGoogleClientId('123456789012-abcdefghijk.apps.googleusercontent.com'));
+});
+
+test('parseSteamProfile понимает ссылки и SteamID64', () => {
+  assert.deepEqual(parseSteamProfile('https://steamcommunity.com/profiles/76561198000000005/'), { steamId: '76561198000000005' });
+  assert.deepEqual(parseSteamProfile('steamcommunity.com/id/s1mple'), { vanity: 's1mple' });
+  assert.deepEqual(parseSteamProfile('76561198000000005'), { steamId: '76561198000000005' });
+  assert.equal(parseSteamProfile('привет'), null);
 });
 
 test('extractMapName находит карту в заголовке демки', () => {
   const header = Buffer.concat([
     Buffer.from('PBDEMS2\0'),
     Buffer.from([0x10, 0x20, 0x00, 0x00, 0x01, 0x02]),
-    Buffer.from('\x12Valve Counter-Strike 2 eu_north Server\x2a\x09de_mirage\x32\x03csgo', 'latin1'),
+    Buffer.from('\x12Valve Counter-Strike 2 eu_north Server\x2a\x09de_mirage\x32\x04csgo', 'latin1'),
   ]);
   assert.equal(extractMapName(header), 'de_mirage');
   assert.equal(extractMapName(Buffer.from('nothing here made_up')), null);
@@ -98,18 +112,15 @@ test('getNextShareCode объясняет ошибку 403 по-русски', a
   const { impl } = fakeFetch([{ status: 403 }]);
   await assert.rejects(
     getNextShareCode({ apiKey: 'k', steamId: '7656', authCode: 'a', knownCode: 'x', fetchImpl: impl }),
-    /MY_AUTH_CODE/,
+    /код истории матчей/,
   );
 });
 
 test('isCheckDay учитывает часовой пояс', () => {
   const days = parseDays('fri,sat');
-  // Пятница 23:30 в Ташкенте = пятница 18:30 UTC
-  assert.ok(isCheckDay(new Date('2026-12-04T18:30:00Z'), days, 'Asia/Tashkent'));
-  // Пятница 20:00 UTC = суббота 01:00 в Ташкенте
-  assert.ok(isCheckDay(new Date('2026-12-04T20:00:00Z'), days, 'Asia/Tashkent'));
-  // Воскресенье в Ташкенте
-  assert.ok(!isCheckDay(new Date('2026-12-06T10:00:00Z'), days, 'Asia/Tashkent'));
+  assert.ok(isCheckDay(new Date('2026-12-04T18:30:00Z'), days, 'Asia/Tashkent')); // пт 23:30
+  assert.ok(isCheckDay(new Date('2026-12-04T20:00:00Z'), days, 'Asia/Tashkent')); // сб 01:00
+  assert.ok(!isCheckDay(new Date('2026-12-06T10:00:00Z'), days, 'Asia/Tashkent')); // вс
 });
 
 test('escapeHtml', () => {
