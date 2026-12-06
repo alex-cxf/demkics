@@ -142,42 +142,68 @@ async function finishSetup() {
 
 // ── Шаги, которые идут в фоне ──
 
+let loginSeq = 0;
+
+/** Прервать идущий вход бот-аккаунта (например, по /cancel или /botaccount). */
+function cancelSteamLogin() {
+  if (flow.busy !== 'steamLogin') return;
+  loginSeq += 1; // старый вход больше ничего не меняет в flow
+  const reject = flow.guardReject;
+  flow.busy = null;
+  flow.awaiting = null;
+  flow.guardResolve = null;
+  flow.guardReject = null;
+  reject?.(new Error(CANCELLED));
+}
+
 function startSteamLogin(password) {
+  const id = ++loginSeq;
+  const current = () => id === loginSeq;
   flow.busy = 'steamLogin';
   flow.awaiting = null;
-  let cancelled = false;
   (async () => {
     const state = await readState();
+    const username = state.steam.botUsername;
     await say('⏳ Вхожу в Steam бот-аккаунтом…');
     try {
       const result = await loginWithPassword({
-        username: state.steam.botUsername,
+        username,
         password,
         askCode: (domain, lastCodeWrong) => new Promise((resolve, reject) => {
+          if (!current()) {
+            reject(new Error(CANCELLED));
+            return;
+          }
           flow.awaiting = 'steamGuard';
           flow.guardResolve = resolve;
           flow.guardReject = reject;
-          const where = domain ? `на почту бот-аккаунта (…@${escapeHtml(domain)})` : 'в мобильное приложение Steam Guard бот-аккаунта';
-          say(`${lastCodeWrong ? '❌ Код не подошёл. ' : ''}🔑 Steam отправил код ${where}. Пришлите его сюда (5 символов).`);
+          const prefix = lastCodeWrong ? '❌ Код не подошёл — дождитесь нового и пришлите ещё раз.\n\n' : '';
+          say(domain
+            ? `${prefix}🔑 Steam отправил код на почту бот-аккаунта (…@${escapeHtml(domain)}). Пришлите его сюда (5 символов).`
+            : `${prefix}🔑 Нужен код Steam Guard бот-аккаунта: приложение Steam → переключитесь на бот-аккаунт → значок щита. Пришлите 5 символов сюда.\n\nЗапрос «Подтвердить вход» в приложении здесь не поможет — нужен именно код.`);
         }),
       });
+      if (!current()) return;
       state.steam.refreshToken = result.refreshToken;
+      if (!state.steam.botUsername) state.steam.botUsername = username;
       await writeState(state);
       await say(`✅ Бот-аккаунт вошёл в Steam.${result.csLicenseAdded ? ' CS2 добавлена в его библиотеку.' : ''}`);
     } catch (err) {
-      if (err.message === CANCELLED) cancelled = true;
-      else await say(`❌ ${escapeHtml(err.message)}`);
+      if (!current() || err.message === CANCELLED) return;
+      await say(`❌ ${escapeHtml(err.message)}`);
       if (err.badPassword) {
         state.steam.botUsername = null;
         await writeState(state);
       }
     } finally {
-      flow.busy = null;
-      flow.awaiting = null;
-      flow.guardResolve = null;
-      flow.guardReject = null;
+      if (current()) {
+        flow.busy = null;
+        flow.awaiting = null;
+        flow.guardResolve = null;
+        flow.guardReject = null;
+      }
     }
-    if (!cancelled) await afterStep();
+    if (current()) await afterStep();
   })();
 }
 
@@ -358,6 +384,7 @@ async function handleInput(step, text, msg) {
 // ── Команды ──
 
 async function resetAndContinue(mutate, note) {
+  if (flow.busy === 'steamLogin') cancelSteamLogin();
   const state = await readState();
   mutate(state);
   state.setupDoneAt = null;
@@ -386,8 +413,8 @@ async function handleCommand(command) {
     case '/setup':
       return say(SETUP_MENU);
     case '/cancel':
+      cancelSteamLogin();
       flow.googleAbort?.abort();
-      flow.guardReject?.(new Error(CANCELLED));
       flow.awaiting = null;
       flow.busy = null;
       return say('Отменено. /start — продолжить настройку.');
@@ -400,6 +427,7 @@ async function handleCommand(command) {
     case '/sharecode':
       return resetAndContinue((s) => { s.steam.firstShareCode = null; s.lastShareCode = null; }, 'Бот начнёт цепочку матчей заново с кода, который вы пришлёте.');
     case '/botaccount':
+      cancelSteamLogin();
       return resetAndContinue((s) => { s.steam.refreshToken = null; s.steam.botUsername = null; });
     case '/google':
       flow.googleAbort?.abort();

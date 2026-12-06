@@ -310,3 +310,22 @@ test('загрузка большого файла частями с обрыв�
     globalThis.fetch = inner;
   }
 });
+
+test('/botaccount посреди входа начинает вход заново, а не зависает', async () => {
+  await userSays('/botaccount');
+  assert.match(lastSent(), /Шаг 5 из 6/);
+  await userSays('my_bot_acc');
+  await userSays('first password');
+  await waitFor(() => /Нужен код Steam Guard|Steam отправил код/.test(lastSent()), 'запрос кода');
+
+  await userSays('/botaccount'); // передумали посреди входа
+  await waitFor(() => /Шаг 5 из 6/.test(lastSent()), 'снова вопрос про логин');
+  await userSays('my_bot_acc');
+  await userSays('second password');
+  await waitFor(() => /Steam отправил код/.test(lastSent()), 'новый запрос кода');
+  assert.equal(steamLogins.at(-1).password, 'second password');
+  await userSays('ABC12');
+  await waitFor(() => sent.some((t, i) => i > sent.length - 6 && /Бот-аккаунт вошёл/.test(t)), 'успешный вход');
+  await waitFor(() => /Новых матчей нет|Загружено/.test(lastSent()), 'проверка после настройки');
+  assert.equal((await readState()).steam.refreshToken, 'steam-token-1');
+});
