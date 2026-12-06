@@ -1,0 +1,13 @@
+services:
+  bot:
+    build: .
+    image: cs2-demo-bot
+    env_file: .env
+    volumes:
+      - ./data:/data
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

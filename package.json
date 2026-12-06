@@ -1,0 +1,29 @@
+{
+  "name": "cs2-demo-bot",
+  "version": "1.0.0",
+  "description": "Скачивает демки CS2 после каждого матча, загружает их на Google Диск и присылает ссылку в Telegram",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node src/login.js",
+    "doctor": "node src/doctor.js",
+    "test": "node --experimental-test-module-mocks --test test/*.test.js"
+  },
+  "dependencies": {
+    "globaloffensive": "^3.3.0",
+    "globaloffensive-sharecode": "^1.1.1",
+    "steam-totp": "^2.1.2",
+    "steam-user": "^5.3.0",
+    "unbzip2-stream": "^1.4.3"
+  },
+  "overrides": {
+    "steam-user": {
+      "steam-appticket": "^2.0.1",
+      "adm-zip": "^0.6.1"
+    }
+  }
+}
