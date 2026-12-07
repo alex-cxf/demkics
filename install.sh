@@ -5,13 +5,14 @@
 #
 # Повторный запуск обновляет бота до свежей версии; настройки (.env и data/) сохраняются.
 # Для закрытого репозитория передайте токен GitHub: GITHUB_TOKEN=... bash install.sh
-set -euo pipefail
+set -Eeuo pipefail
 
 REPO="${REPO:-alex-cxf/demkics}"
 BRANCH="${BRANCH:-main}"
 DIR="${DIR:-/opt/demkics}"
 
 say() { printf '\n\033[1m%s\033[0m\n' "$*"; }
+trap 'printf "\n\033[31mУстановка прервалась на строке %s. Пришлите этот текст — разберёмся.\033[0m\n" "$LINENO" >&2' ERR
 die() { printf '\n\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "Запустите от root (через sudo)."
@@ -37,7 +38,9 @@ cd "$DIR"
 
 [ -f .env ] || cp .env.example .env
 chmod 600 .env
-token="$(grep -E '^TELEGRAM_BOT_TOKEN=' .env | head -n1 | cut -d= -f2- | tr -d "\"' ")"
+# Значение из .env (пусто, если строки нет — старые .env могут не содержать новых ключей).
+get_env() { { grep -E "^$1=" .env || true; } | head -n1 | cut -d= -f2- | tr -d "\"' "; }
+token="$(get_env TELEGRAM_BOT_TOKEN)"
 [ -n "$token" ] || token="${TELEGRAM_BOT_TOKEN:-}"
 while ! [[ "$token" =~ ^[0-9]+:[A-Za-z0-9_-]{30,}$ ]]; do
   [ -n "$token" ] && echo "Токен выглядит неправильно. Пример: 123456789:AAE…"
@@ -53,10 +56,10 @@ fi
 
 # Ключи my.telegram.org: с ними бот присылает демки файлом (до 2 ГБ), без них — только ссылкой.
 set_env() {
-  if grep -qE "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
+  if grep -qE "^$1=" .env 2>/dev/null; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
 }
-api_id="$(grep -E '^TELEGRAM_API_ID=' .env | head -n1 | cut -d= -f2- | tr -d "\"' ")"
-api_hash="$(grep -E '^TELEGRAM_API_HASH=' .env | head -n1 | cut -d= -f2- | tr -d "\"' ")"
+api_id="$(get_env TELEGRAM_API_ID)"
+api_hash="$(get_env TELEGRAM_API_HASH)"
 [ -n "$api_id" ] || api_id="${TELEGRAM_API_ID:-}"
 [ -n "$api_hash" ] || api_hash="${TELEGRAM_API_HASH:-}"
 if ! [[ "$api_id" =~ ^[0-9]{3,12}$ && "$api_hash" =~ ^[a-fA-F0-9]{32}$ ]]; then
