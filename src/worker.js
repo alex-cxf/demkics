@@ -69,11 +69,11 @@ async function clearError(state) {
 }
 
 /** Обрабатывает один матч. Возвращает 'done' | 'retry' (попробовать в следующий раз). */
-async function processMatch(state, shareCode, match) {
+async function processMatch(state, shareCode, match, { force = false } = {}) {
   const info = summarizeMatch(match, settings(await readState()).steamId);
   const ageMs = info.playedAt ? Date.now() - info.playedAt.getTime() : 0;
 
-  if (state.processed.includes(info.matchId)) return 'done';
+  if (!force && state.processed.includes(info.matchId)) return 'done';
 
   if (!info.demoUrl) {
     if (ageMs < DAY) {
@@ -120,7 +120,7 @@ async function processMatch(state, shareCode, match) {
       await sendMessage(formatMatchMessage({ info, mapName, size, link: info.demoUrl }), chatId);
     }
 
-    state.processed.push(info.matchId);
+    if (!state.processed.includes(info.matchId)) state.processed.push(info.matchId);
     state.lastUploadAt = Date.now();
     await writeState(state);
     log.info(`Готово: ${fileName}`);
@@ -200,6 +200,32 @@ export async function runCheck({ manual = false } = {}) {
   } finally {
     running = false;
     if (manual) log.info('Ручная проверка завершена.');
+  }
+}
+
+/** Ещё раз прислать демку последнего обработанного матча (команда /last). */
+export async function resendLast() {
+  if (running) return '⏳ Проверка уже идёт, подождите.';
+  const state = await readState();
+  if (!isSetupComplete(state)) return '⚙️ Настройка ещё не завершена — напишите боту /start.';
+  const code = state.lastShareCode || settings(state).firstShareCode;
+  running = true;
+  try {
+    const matches = await fetchMatches([code], {
+      refreshToken: settings(state).steamRefreshToken,
+      onNewRefreshToken: async (token) => {
+        state.steam.refreshToken = token;
+        await writeState(state);
+      },
+    });
+    const match = matches.get(code);
+    if (!match) return '❌ Game Coordinator не вернул данные матча. Попробуйте позже.';
+    const result = await processMatch(state, code, match, { force: true });
+    return result === 'done' ? '✅ Готово.' : '⏳ Демка пока недоступна на сервере Valve, попробуйте позже.';
+  } catch (err) {
+    return `❌ ${escapeHtml(err?.message || String(err))}`;
+  } finally {
+    running = false;
   }
 }
 

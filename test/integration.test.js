@@ -287,3 +287,11 @@ test('без своего сервера Bot API присылает ссылку
     config.useLocalApi = true;
   }
 });
+
+test('/last присылает демку последнего матча ещё раз', async () => {
+  const before = documents.length;
+  await userSays('/last');
+  await waitFor(() => /Готово/.test(lastSent()), 'ответ на /last');
+  assert.equal(documents.length, before + 1);
+  assert.match(documents.at(-1).name, /de_inferno/);
+});

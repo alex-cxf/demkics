@@ -4,7 +4,7 @@ import { readState, writeState, settings, isSetupComplete } from './state.js';
 import { sendMessage, deleteMessage, escapeHtml } from './telegram.js';
 import { resolveVanity, getPersonaName, getNextShareCode, SteamApiError } from './steamApi.js';
 import { loginWithPassword } from './steamLogin.js';
-import { runCheck, statusText } from './worker.js';
+import { runCheck, statusText, resendLast } from './worker.js';
 import { describeDays } from './schedule.js';
 import { log } from './log.js';
 
@@ -22,6 +22,7 @@ const flow = {
 const HELP = [
   '<b>Команды</b>',
   '/check — проверить новые матчи сейчас',
+  '/last — прислать демку последнего матча ещё раз',
   '/status — состояние бота',
   '/setup — изменить настройки',
 ].join('\n');
@@ -327,6 +328,13 @@ async function handleCommand(command) {
       }
       await say('🔎 Проверяю новые матчи…');
       return say(await runCheck({ manual: true }));
+    case '/last':
+      if (!isSetupComplete(state)) {
+        await say('Сначала завершим настройку.');
+        return continueSetup();
+      }
+      await say('📦 Готовлю демку последнего матча…');
+      return say(await resendLast());
     case '/setup':
       return say(SETUP_MENU);
     case '/cancel':
