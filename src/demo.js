@@ -88,7 +88,7 @@ function localParts(date, timeZone) {
   return parts;
 }
 
-/** Имя файла на Диске: 2026-12-05_21-30_de_mirage_13-11_premier.dem (только латиница — удобно для playdemo). */
+/** Имя файла демки: 2026-12-05_21-30_de_mirage_13-11_premier.dem (только латиница — удобно для playdemo). */
 export function buildDemoFileName(info, mapName, timeZone) {
   const date = info.playedAt || new Date();
   const p = localParts(date, timeZone);

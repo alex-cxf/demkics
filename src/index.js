@@ -1,9 +1,9 @@
 // Главный процесс: слушает Telegram (настройка и команды) и по расписанию проверяет новые матчи.
 import { config, validateConfig, parseDays } from './config.js';
-import { readState, settings, isSetupComplete } from './state.js';
+import { readState, writeState, settings, isSetupComplete } from './state.js';
 import { isCheckDay, describeDays } from './schedule.js';
 import { runCheck } from './worker.js';
-import { getMe, sendMessage, startPolling } from './telegram.js';
+import { sendMessage, startPolling, logOutFromCloud, waitForApi } from './telegram.js';
 import { onMessage, continueSetup } from './bot.js';
 import { log } from './log.js';
 
@@ -25,10 +25,18 @@ async function tick() {
 }
 
 async function main() {
-  const me = await getMe();
-  log.info(`Telegram-бот @${me.username} запущен. Проверка: ${describeDays(config.checkDaysRaw)}, каждые ${config.checkEveryMinutes} мин (${config.timeZone}).`);
-
   const state = await readState();
+
+  if (config.useLocalApi && !state.tgMovedToLocal) {
+    // Один раз: переводим бота с облака Telegram на свой сервер Bot API (файлы до 2 ГБ).
+    log.info('Перевожу бота на свой сервер Telegram Bot API…');
+    await logOutFromCloud();
+    state.tgMovedToLocal = true;
+    await writeState(state);
+  }
+  const me = await waitForApi();
+  log.info(`Telegram-бот @${me.username} запущен${config.useLocalApi ? ' (свой сервер Bot API, файлы до 2 ГБ)' : ''}. Проверка: ${describeDays(config.checkDaysRaw)}, каждые ${config.checkEveryMinutes} мин (${config.timeZone}).`);
+
   const { chatId } = settings(state);
   startPolling(onMessage);
 

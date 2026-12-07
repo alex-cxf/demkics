@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 process.env.TZ = 'Asia/Tashkent';
-const { parseDays, isShareCode, isAuthCode, isApiKey, parseSteamProfile, isGoogleClientId } = await import('../src/config.js');
+const { parseDays, isShareCode, isAuthCode, isApiKey, parseSteamProfile } = await import('../src/config.js');
 const { extractMapName, buildDemoFileName, formatLocalDateTime } = await import('../src/demo.js');
 const { summarizeMatch, accountIdFromSteamId64 } = await import('../src/matchInfo.js');
 const { getAllNewShareCodes, getNextShareCode } = await import('../src/steamApi.js');
@@ -26,7 +26,6 @@ test('проверка форматов кодов', () => {
   assert.ok(!isAuthCode('AB12-CD34-FG56'));
   assert.ok(isApiKey('0123456789ABCDEF0123456789abcdef'));
   assert.ok(!isApiKey('0123456789ABCDEF'));
-  assert.ok(isGoogleClientId('123456789012-abcdefghijk.apps.googleusercontent.com'));
 });
 
 test('parseSteamProfile понимает ссылки и SteamID64', () => {

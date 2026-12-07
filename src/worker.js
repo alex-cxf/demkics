@@ -1,4 +1,4 @@
-// Одна проверка: новые share-коды → данные матчей у GC → скачать демку → Google Диск → Telegram.
+// Одна проверка: новые share-коды → данные матчей у GC → скачать демку → прислать файл в Telegram.
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
@@ -7,8 +7,7 @@ import { getAllNewShareCodes } from './steamApi.js';
 import { fetchMatches, matchIdFromShareCode } from './gc.js';
 import { summarizeMatch } from './matchInfo.js';
 import { downloadDemo, readMapName, buildDemoFileName, formatLocalDateTime, DemoNotFoundError } from './demo.js';
-import { uploadFile, makePublic } from './googleDrive.js';
-import { sendMessage, escapeHtml } from './telegram.js';
+import { sendMessage, sendDocument, escapeHtml } from './telegram.js';
 import { describeDays } from './schedule.js';
 import { log } from './log.js';
 
@@ -25,7 +24,9 @@ async function notify(html) {
 
 function formatSize(bytes) {
   if (!bytes) return '';
-  return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(2)} ГБ` : `${Math.round(bytes / 1024 ** 2)} МБ`;
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} ГБ`;
+  const mb = bytes / 1024 ** 2;
+  return `${mb < 10 ? mb.toFixed(1) : Math.round(mb)} МБ`;
 }
 
 export function formatMatchMessage({ info, mapName, link, size }) {
@@ -39,7 +40,9 @@ export function formatMatchMessage({ info, mapName, link, size }) {
   }
   if (info.durationSec) lines.push(`⏱ ≈ ${Math.round(info.durationSec / 60)} мин`);
   if (size) lines.push(`💾 Демка: ${formatSize(size)}`);
-  lines.push(link ? `\n📁 <a href="${escapeHtml(link)}">Открыть на Google Диске</a>` : '\n📁 Загружено на Google Диск');
+  if (link) {
+    lines.push(`\n⬇️ <a href="${escapeHtml(link)}">Скачать демку</a> — архив .bz2 с сервера Valve, ссылка работает около месяца.`);
+  }
   return lines.join('\n');
 }
 
@@ -83,6 +86,7 @@ async function processMatch(state, shareCode, match) {
   }
 
   const localPath = path.join(config.tmpDir, `${info.matchId}.dem`);
+  let namedPath = null;
   try {
     log.info(`Скачиваю демку матча ${info.matchId}…`);
     let size;
@@ -103,20 +107,28 @@ async function processMatch(state, shareCode, match) {
 
     const mapName = info.mapFromGc || (await readMapName(localPath).catch(() => null));
     const fileName = buildDemoFileName(info, mapName, config.timeZone);
-    log.info(`Загружаю на Google Диск: ${fileName} (${formatSize(size)})…`);
-    const uploaded = await uploadFile(localPath, fileName);
-    if (config.driveLinkMode === 'public') await makePublic(uploaded.id);
-    const { link } = uploaded;
+    const { chatId } = settings(state);
+
+    if (config.useLocalApi) {
+      // Файл с понятным именем — так он и придёт в Telegram.
+      namedPath = path.join(config.tmpDir, fileName);
+      await fsp.rename(localPath, namedPath);
+      log.info(`Отправляю в Telegram: ${fileName} (${formatSize(size)})…`);
+      await sendDocument(namedPath, formatMatchMessage({ info, mapName, size }), chatId);
+    } else {
+      // Без своего сервера Bot API файл больше 50 МБ не отправить — даём ссылку Valve.
+      await sendMessage(formatMatchMessage({ info, mapName, size, link: info.demoUrl }), chatId);
+    }
 
     state.processed.push(info.matchId);
     state.lastUploadAt = Date.now();
     await writeState(state);
     log.info(`Готово: ${fileName}`);
-    await notify(formatMatchMessage({ info, mapName, link, size })).catch((err) => log.error('Telegram:', err.message));
     return 'done';
   } finally {
     await fsp.rm(localPath, { force: true });
     await fsp.rm(`${localPath}.part`, { force: true });
+    if (namedPath) await fsp.rm(namedPath, { force: true });
   }
 }
 
@@ -202,7 +214,7 @@ export async function statusText() {
     `Последняя загрузка: ${fmt(state.lastUploadAt)}`,
     `Загружено демок: ${state.processed.length}`,
     `Бот-аккаунт Steam: ${s.steamRefreshToken ? `вошёл${s.botUsername ? ` (${escapeHtml(s.botUsername)})` : ''}` : 'не вошёл'}`,
-    `Google Диск: ${s.googleRefreshToken ? 'подключён' : 'не подключён'}`,
+    `Демки: ${config.useLocalApi ? 'файлом в Telegram (свой сервер Bot API)' : 'ссылкой Valve (файлы больше 50 МБ без своего сервера Bot API не отправить)'}`,
     `Проверяю: ${describeDays(config.checkDaysRaw)}, каждые ${config.checkEveryMinutes} мин`,
   ];
   if (state.lastError) lines.push(`Последняя ошибка: ${escapeHtml(state.lastError.text)}`);

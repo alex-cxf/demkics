@@ -11,8 +11,15 @@ export function escapeHtml(text) {
     .replace(/>/g, '&gt;');
 }
 
-async function call(method, payload, { timeoutMs = 30_000 } = {}) {
-  const res = await fetch(`https://api.telegram.org/bot${config.tgToken}/${method}`, {
+const CLOUD_API = 'https://api.telegram.org';
+
+/** Свой сервер Bot API (файлы до 2 ГБ), если заданы TELEGRAM_API_ID и TELEGRAM_API_HASH; иначе облако Telegram. */
+function apiBase() {
+  return config.useLocalApi ? config.tgLocalApiUrl.replace(/\/+$/, '') : CLOUD_API;
+}
+
+async function call(method, payload, { timeoutMs = 30_000, base = apiBase() } = {}) {
+  const res = await fetch(`${base}/bot${config.tgToken}/${method}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify(payload ?? {}),
@@ -30,6 +37,34 @@ async function call(method, payload, { timeoutMs = 30_000 } = {}) {
     throw new Error(`Telegram: ${body.description}`);
   }
   return body.result;
+}
+
+/**
+ * Перевод бота на свой сервер Bot API: Telegram просит один раз выйти из облачного.
+ * Не падаем, если не получилось (например, бот уже вышел раньше): свой сервер всё равно заработает.
+ */
+export async function logOutFromCloud() {
+  try {
+    await call('logOut', {}, { base: CLOUD_API });
+  } catch (err) {
+    log.warn('Выход из облачного Bot API:', err.message);
+  }
+}
+
+/** Ждёт, пока свой сервер Bot API запустится (после старта контейнера ему нужно несколько секунд). */
+export async function waitForApi(maxMs = 120_000) {
+  const until = Date.now() + maxMs;
+  let lastError;
+  while (Date.now() < until) {
+    try {
+      return await call('getMe', {}, { timeoutMs: 10_000 });
+    } catch (err) {
+      lastError = err;
+      if (/TELEGRAM_BOT_TOKEN/.test(err.message)) throw err;
+      await sleep(3000);
+    }
+  }
+  throw new Error(`Сервер Telegram Bot API не отвечает: ${lastError?.message}`);
 }
 
 export async function sendMessage(html, chatId) {
@@ -57,6 +92,19 @@ export async function deleteMessage(chatId, messageId) {
     log.warn('Не удалось удалить сообщение:', err.message);
     return false;
   }
+}
+
+/**
+ * Отправляет файл с сервера (только через свой сервер Bot API: до 2 ГБ).
+ * filePath — путь, который видит и бот, и сервер Bot API (общая папка /data/tmp).
+ */
+export async function sendDocument(filePath, captionHtml, chatId) {
+  const caption = captionHtml.length > 1000 ? `${captionHtml.slice(0, 990)}…` : captionHtml;
+  return call(
+    'sendDocument',
+    { chat_id: chatId, document: `file://${filePath}`, caption, parse_mode: 'HTML', disable_content_type_detection: true },
+    { timeoutMs: 60 * 60_000 },
+  );
 }
 
 export async function getMe() {

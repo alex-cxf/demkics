@@ -36,6 +36,12 @@ function trimmed(name, fallback = '') {
 export const config = {
   tgToken: trimmed('TELEGRAM_BOT_TOKEN'),
 
+  // Свой сервер Telegram Bot API: с ним бот отправляет файлы до 2 ГБ (обычный бот — только до 50 МБ).
+  // Ключи берутся на my.telegram.org → API development tools.
+  tgApiId: trimmed('TELEGRAM_API_ID'),
+  tgApiHash: trimmed('TELEGRAM_API_HASH'),
+  tgLocalApiUrl: trimmed('TELEGRAM_LOCAL_API_URL', 'http://telegram-api:8081'),
+
   // Необязательные значения: если заданы в .env, бот не будет их спрашивать.
   envOverrides: {
     chatId: trimmed('TELEGRAM_CHAT_ID'),
@@ -43,12 +49,7 @@ export const config = {
     steamId: trimmed('MY_STEAM_ID64'),
     authCode: trimmed('MY_AUTH_CODE'),
     firstShareCode: trimmed('FIRST_SHARE_CODE'),
-    googleClientId: trimmed('GOOGLE_CLIENT_ID'),
-    googleClientSecret: trimmed('GOOGLE_CLIENT_SECRET'),
   },
-
-  driveFolder: trimmed('DRIVE_FOLDER', 'CS2 Demos'),
-  driveLinkMode: trimmed('DRIVE_LINK_MODE', 'private').toLowerCase(),
 
   checkEveryMinutes: Math.max(2, Number(trimmed('CHECK_EVERY_MINUTES', '10')) || 10),
   checkDaysRaw: trimmed('CHECK_DAYS', 'fri,sat,sun'),
@@ -57,6 +58,7 @@ export const config = {
   dataDir: trimmed('DATA_DIR', '/data'),
 };
 
+config.useLocalApi = Boolean(config.tgApiId && config.tgApiHash);
 config.tmpDir = path.join(config.dataDir, 'tmp');
 config.steamDataDir = path.join(config.dataDir, 'steam');
 config.stateFile = path.join(config.dataDir, 'state.json');
@@ -98,16 +100,14 @@ export function parseSteamProfile(input) {
   return null;
 }
 
-export function isGoogleClientId(id) {
-  return /^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/i.test(String(id || '').trim());
-}
 
 /** Проблемы с .env, из-за которых бот не может стартовать. */
 export function validateConfig() {
   const problems = [];
   if (!config.tgToken) problems.push('TELEGRAM_BOT_TOKEN не заполнен — это токен вашего бота от @BotFather.');
   else if (!/^\d+:[A-Za-z0-9_-]{30,}$/.test(config.tgToken)) problems.push('TELEGRAM_BOT_TOKEN выглядит неправильно. Пример: 123456789:AAE…');
-  if (!['private', 'public'].includes(config.driveLinkMode)) problems.push('DRIVE_LINK_MODE может быть только private или public.');
+  if (config.tgApiId && !/^\d{3,12}$/.test(config.tgApiId)) problems.push('TELEGRAM_API_ID — это число (api_id с my.telegram.org).');
+  if (config.tgApiHash && !/^[a-f0-9]{32}$/i.test(config.tgApiHash)) problems.push('TELEGRAM_API_HASH — 32 символа (api_hash с my.telegram.org).');
   try {
     parseDays(config.checkDaysRaw);
   } catch (err) {

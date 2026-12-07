@@ -17,12 +17,7 @@ function emptyState() {
       botUsername: null,
       refreshToken: null, // вход бот-аккаунта (пароль не храним)
     },
-    google: {
-      clientId: null,
-      clientSecret: null,
-      refreshToken: null,
-      folderId: null,
-    },
+    tgMovedToLocal: false, // бот уже переведён на свой сервер Telegram Bot API
     lastShareCode: null,
     processed: [],
     lastCheckAt: null,
@@ -47,9 +42,9 @@ export async function readState(file = config.stateFile) {
     ...base,
     ...loaded,
     steam: { ...base.steam, ...(loaded.steam || {}) },
-    google: { ...base.google, ...(loaded.google || {}) },
     processed: Array.isArray(loaded.processed) ? loaded.processed : [],
   };
+  delete cached.google; // от старой версии с Google Диском: токены больше не нужны
   return cached;
 }
 
@@ -76,10 +71,6 @@ export function settings(state = cached) {
     firstShareCode: o.firstShareCode || state.steam.firstShareCode,
     botUsername: state.steam.botUsername,
     steamRefreshToken: state.steam.refreshToken,
-    googleClientId: o.googleClientId || state.google.clientId,
-    googleClientSecret: o.googleClientSecret || state.google.clientSecret,
-    googleRefreshToken: state.google.refreshToken,
-    folderId: state.google.folderId,
   };
 }
 
@@ -87,7 +78,7 @@ export function isSetupComplete(state = cached) {
   const s = settings(state);
   return Boolean(
     s.chatId && s.apiKey && s.steamId && s.authCode && s.firstShareCode
-      && s.steamRefreshToken && s.googleClientId && s.googleClientSecret && s.googleRefreshToken,
+      && s.steamRefreshToken,
   );
 }
 

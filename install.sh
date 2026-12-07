@@ -51,15 +51,46 @@ else
   printf '\nTELEGRAM_BOT_TOKEN=%s\n' "$token" >> .env
 fi
 
+# Ключи my.telegram.org: с ними бот присылает демки файлом (до 2 ГБ), без них — только ссылкой.
+set_env() {
+  if grep -qE "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else printf '%s=%s\n' "$1" "$2" >> .env; fi
+}
+api_id="$(grep -E '^TELEGRAM_API_ID=' .env | head -n1 | cut -d= -f2- | tr -d "\"' ")"
+api_hash="$(grep -E '^TELEGRAM_API_HASH=' .env | head -n1 | cut -d= -f2- | tr -d "\"' ")"
+[ -n "$api_id" ] || api_id="${TELEGRAM_API_ID:-}"
+[ -n "$api_hash" ] || api_hash="${TELEGRAM_API_HASH:-}"
+if ! [[ "$api_id" =~ ^[0-9]{3,12}$ && "$api_hash" =~ ^[a-fA-F0-9]{32}$ ]]; then
+  say "Нужны ключи Telegram, чтобы бот мог присылать демки файлом (до 2 ГБ)."
+  echo "Откройте https://my.telegram.org → войдите по номеру телефона → API development tools."
+  echo "Заполните App title и Short name любыми словами (например cs2demos) и нажмите Create application."
+  while ! [[ "$api_id" =~ ^[0-9]{3,12}$ ]]; do
+    printf 'Вставьте App api_id (число) и нажмите Enter: '
+    read -r api_id </dev/tty || die "Не удалось прочитать api_id."
+    api_id="$(printf '%s' "$api_id" | tr -d "\"' ")"
+  done
+  while ! [[ "$api_hash" =~ ^[a-fA-F0-9]{32}$ ]]; do
+    printf 'Вставьте App api_hash (32 символа) и нажмите Enter: '
+    read -r api_hash </dev/tty || die "Не удалось прочитать api_hash."
+    api_hash="$(printf '%s' "$api_hash" | tr -d "\"' ")"
+  done
+fi
+set_env TELEGRAM_API_ID "$api_id"
+set_env TELEGRAM_API_HASH "$api_hash"
+mkdir -p data/tmp
+
+# Имя бота узнаём до запуска: после перехода на свой сервер Bot API облачный адрес на время недоступен.
+username="$(curl -fsS "https://api.telegram.org/bot$token/getMe" 2>/dev/null | sed -n 's/.*"username":"\([^"]*\)".*/\1/p' || true)"
+
 say "Собираю и запускаю бота (2–3 минуты)…"
 docker compose up -d --build
 
-username="$(curl -fsS "https://api.telegram.org/bot$token/getMe" | sed -n 's/.*"username":"\([^"]*\)".*/\1/p' || true)"
 sleep 3
 docker compose ps --format '{{.Name}}: {{.Status}}' 2>/dev/null || true
 
 say "✅ Готово!"
-if [ -n "$username" ]; then
+if [ -f data/state.json ]; then
+  echo "Бот обновлён, настройки сохранены. В Telegram придёт «🟢 Бот демок CS2 запущен»."
+elif [ -n "$username" ]; then
   echo "Откройте https://t.me/$username и нажмите «Старт» — бот сам задаст все вопросы."
 else
   echo "Откройте своего бота в Telegram и нажмите «Старт» — он сам задаст все вопросы."

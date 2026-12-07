@@ -1,13 +1,38 @@
 services:
-  bot:
-    build: .
-    image: cs2-demo-bot
-    env_file: .env
+  # Свой сервер Telegram Bot API: бот может отправлять файлы до 2 ГБ (облачный — только до 50 МБ).
+  telegram-api:
+    image: aiogram/telegram-bot-api:latest
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_LOCAL: "1"
     volumes:
-      - ./data:/data
+      - telegram-api-data:/var/lib/telegram-bot-api
+      # Демки, которые бот скачал: сервер Bot API берёт файл отсюда по пути file:///data/tmp/…
+      - ./data/tmp:/data/tmp:ro
     restart: unless-stopped
     logging:
       driver: json-file
       options:
         max-size: "5m"
         max-file: "3"
+
+  bot:
+    build: .
+    image: cs2-demo-bot
+    env_file: .env
+    environment:
+      TELEGRAM_LOCAL_API_URL: http://telegram-api:8081
+    volumes:
+      - ./data:/data
+    depends_on:
+      - telegram-api
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+volumes:
+  telegram-api-data:

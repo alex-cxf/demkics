@@ -1,5 +1,5 @@
-// Вся цепочка без настоящих Steam/Telegram/Google: от /start в Telegram до ссылки на демку.
-// Подменяются: HTTP-ответы Steam Web API, Telegram и Google; вход в Steam и Game Coordinator — заглушки.
+// Вся цепочка без настоящих Steam/Telegram: от /start в Telegram до файла демки в чате.
+// Подменяются: HTTP-ответы Steam Web API и Telegram (облачного и своего сервера Bot API); вход в Steam и Game Coordinator — заглушки.
 // Демки раздаёт локальный HTTP-сервер в формате .dem.bz2, как серверы Valve.
 import { test, mock, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -22,15 +22,15 @@ const C = randomCode(33);
 const API_KEY = '0123456789ABCDEF0123456789ABCDEF';
 const AUTH_CODE = 'AB12-CD34E-FG56';
 const MY_ID = '76561198000000005';
-const CLIENT_ID = '123456789012-abcdefghijk.apps.googleusercontent.com';
-const CLIENT_SECRET = 'GOCSPX-abcdefghijklmnopqrstuvwxyz';
 
 const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'cs2bot-'));
 Object.assign(process.env, {
   DATA_DIR: path.join(tmp, 'data'),
   TELEGRAM_BOT_TOKEN: '123456:TESTTOKENTESTTOKENTESTTOKENTESTTOKEN',
   TZ: 'Asia/Tashkent',
-  DRIVE_FOLDER: 'CS2 Demos',
+  TELEGRAM_API_ID: '1234567',
+  TELEGRAM_API_HASH: '0123456789abcdef0123456789abcdef',
+  TELEGRAM_LOCAL_API_URL: 'http://telegram-api:8081',
 });
 
 // ── Сервер демок ──
@@ -91,13 +91,12 @@ mock.module(new URL('../src/steamLogin.js', import.meta.url).href, {
 });
 
 // ── Подмена HTTP ──
-const sent = []; // сообщения бота
+const sent = []; // сообщения бота (текст и подписи к файлам)
 const deleted = [];
-const driveFiles = new Map(); // id → { name, parents, size }
+const documents = []; // { name, size, caption, host }
+const hosts = new Set();
 let steamChain = { [A]: B };
 let steamStatus = null;
-let devicePolls = 0;
-let uploadSession = null;
 
 const realFetch = globalThis.fetch;
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -105,11 +104,18 @@ const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(b
 globalThis.fetch = async (url, opts = {}) => {
   const u = new URL(String(url));
   const host = u.hostname;
-  if (host === 'api.telegram.org') {
+  if (host === 'api.telegram.org' || host === 'telegram-api') {
+    hosts.add(host);
     const method = u.pathname.split('/').pop();
     const body = JSON.parse(opts.body || '{}');
     if (method === 'sendMessage') sent.push(body.text);
     if (method === 'deleteMessage') deleted.push(body.message_id);
+    if (method === 'sendDocument') {
+      const filePath = body.document.replace('file://', '');
+      const { size } = await fsp.stat(filePath); // файл должен существовать в момент отправки
+      documents.push({ name: path.basename(filePath), size, caption: body.caption, host });
+      sent.push(body.caption);
+    }
     if (method === 'getMe') return json({ ok: true, result: { username: 'test_bot' } });
     return json({ ok: true, result: { message_id: sent.length } });
   }
@@ -122,44 +128,6 @@ globalThis.fetch = async (url, opts = {}) => {
     if (steamStatus) return new Response(null, { status: steamStatus });
     const next = steamChain[u.searchParams.get('knowncode')];
     return next ? json({ result: { nextcode: next } }) : json({ result: { nextcode: 'n/a' } }, 202);
-  }
-  if (host === 'oauth2.googleapis.com') {
-    const p = new URLSearchParams(opts.body);
-    if (u.pathname === '/device/code') {
-      return json({ device_code: 'DEV', user_code: 'WXYZ-ABCD', verification_url: 'https://www.google.com/device', expires_in: 1800, interval: 1 });
-    }
-    if (p.get('grant_type') === 'urn:ietf:params:oauth:grant-type:device_code') {
-      devicePolls += 1;
-      return devicePolls < 2 ? json({ error: 'authorization_pending' }, 428) : json({ access_token: 'at', refresh_token: 'google-rt', expires_in: 3600 });
-    }
-    if (p.get('grant_type') === 'refresh_token') return json({ access_token: 'access-1', expires_in: 3600 });
-  }
-  if (host === 'www.googleapis.com') {
-    assert.equal(opts.headers?.authorization ?? 'Bearer access-1', 'Bearer access-1');
-    if (u.pathname === '/drive/v3/about') return json({ storageQuota: { limit: String(5 * 1024 ** 4), usage: String(1024 ** 4) } });
-    if (u.pathname === '/drive/v3/files' && (opts.method || 'GET') === 'GET') return json({ files: [] });
-    if (u.pathname === '/drive/v3/files' && opts.method === 'POST') {
-      const meta = JSON.parse(opts.body);
-      driveFiles.set('FOLDER1', { name: meta.name, folder: true });
-      return json({ id: 'FOLDER1' });
-    }
-    if (u.pathname.startsWith('/drive/v3/files/')) return json({ id: 'FOLDER1', trashed: false });
-    if (u.pathname === '/upload/drive/v3/files') {
-      const meta = JSON.parse(opts.body);
-      uploadSession = { meta, size: Number(opts.headers['x-upload-content-length']), got: 0 };
-      return new Response(null, { status: 200, headers: { location: 'https://www.googleapis.com/upload/session/1' } });
-    }
-    if (u.pathname === '/upload/session/1') {
-      const range = opts.headers['content-range'];
-      const m = range.match(/bytes (\d+)-(\d+)\/(\d+)/);
-      if (m) uploadSession.got = Number(m[2]) + 1;
-      if (uploadSession.got < uploadSession.size) {
-        return new Response(null, { status: 308, headers: { range: `bytes=0-${uploadSession.got - 1}` } });
-      }
-      const id = `FILE${driveFiles.size}`;
-      driveFiles.set(id, { name: uploadSession.meta.name, parents: uploadSession.meta.parents, size: uploadSession.size });
-      return json({ id, webViewLink: `https://drive.google.com/file/d/${id}/view?usp=drivesdk` });
-    }
   }
   return realFetch(url, opts);
 };
@@ -186,33 +154,33 @@ after(async () => {
   await fsp.rm(tmp, { recursive: true, force: true });
 });
 
-test('настройка в Telegram от /start до первой демки на Диске', async () => {
+test('настройка в Telegram от /start до первой демки файлом в чате', async () => {
   demoReady.add(idOf(A));
   demoReady.add(idOf(B));
 
   await userSays('/start');
   assert.equal((await readState()).chatId, '42', 'первый /start — владелец');
-  assert.match(lastSent(), /Шаг 1 из 6/);
+  assert.match(lastSent(), /Шаг 1 из 5/);
 
   await userSays('кто-то чужой', 777); // чужой чат игнорируется
-  assert.match(lastSent(), /Шаг 1 из 6/);
+  assert.match(lastSent(), /Шаг 1 из 5/);
 
   await userSays('не ключ');
   assert.match(lastSent(), /32 символ/);
   await userSays(API_KEY);
   assert.ok(deleted.includes(messageId), 'сообщение с ключом удалено');
-  assert.match(lastSent(), /Шаг 2 из 6/);
+  assert.match(lastSent(), /Шаг 2 из 5/);
 
   await userSays('https://steamcommunity.com/id/me');
   assert.ok(sent.some((t) => /Профиль: <b>Alex<\/b>/.test(t)));
-  assert.match(lastSent(), /Шаг 3 из 6/);
+  assert.match(lastSent(), /Шаг 3 из 5/);
 
   await userSays(AUTH_CODE);
   assert.ok(deleted.includes(messageId));
-  assert.match(lastSent(), /Шаг 4 из 6/);
+  assert.match(lastSent(), /Шаг 4 из 5/);
 
   await userSays(A);
-  assert.match(lastSent(), /Шаг 5 из 6/);
+  assert.match(lastSent(), /Шаг 5 из 5/);
 
   await userSays('my_bot_acc');
   assert.match(lastSent(), /пароль/);
@@ -222,30 +190,22 @@ test('настройка в Telegram от /start до первой демки н
   assert.deepEqual(steamLogins.at(-1), { username: 'my_bot_acc', password: 'secret pass' });
 
   await userSays('abc12');
-  await waitFor(() => /Шаг 6 из 6/.test(lastSent()), 'шаг Google');
+  await waitFor(() => documents.length === 2, 'две демки файлами', 15_000);
   assert.ok(sent.some((t) => /Бот-аккаунт вошёл в Steam/.test(t)));
+  assert.ok(sent.some((t) => /Настройка завершена/.test(t)));
   const state = await readState();
-  assert.equal(state.steam.refreshToken, 'steam-token-1');
   assert.ok(!JSON.stringify(state).includes('secret pass'), 'пароль не сохраняется');
 
-  await userSays(`${CLIENT_ID}\n${CLIENT_SECRET}`);
-  await waitFor(() => sent.some((t) => /WXYZ-ABCD/.test(t)), 'код для google.com/device');
-  await waitFor(() => sent.filter((t) => /Новый матч/.test(t)).length === 2, 'две демки', 15_000);
-
-  assert.ok(sent.some((t) => /Google Диск подключён/.test(t) && /4\.00 ТБ/.test(t)));
-  assert.ok(sent.some((t) => /Настройка завершена/.test(t)));
-  const files = [...driveFiles.values()].filter((f) => !f.folder);
-  assert.equal(files.length, 2);
-  assert.ok(files.every((f) => /^2025-12-06_\d\d-\d\d_de_inferno_13-9_premier\.dem$/.test(f.name) && f.parents[0] === 'FOLDER1'), JSON.stringify(files));
-  assert.ok(files.every((f) => f.size > 200_000), 'загружена распакованная демка');
-  const msg = sent.find((t) => /Новый матч/.test(t));
-  assert.match(msg, /20 убийств \/ 3 помощи \/ 11 смертей/);
-  assert.match(msg, /drive\.google\.com\/file\/d\/FILE/);
+  assert.ok(documents.every((d) => d.host === 'telegram-api'), 'файлы идут через свой сервер Bot API');
+  assert.ok(documents.every((d) => /^2025-12-06_\d\d-\d\d_de_inferno_13-9_premier\.dem$/.test(d.name)), JSON.stringify(documents));
+  assert.ok(documents.every((d) => d.size > 200_000), 'отправлена распакованная демка');
+  assert.match(documents[0].caption, /Новый матч: de_inferno/);
+  assert.match(documents[0].caption, /20 убийств \/ 3 помощи \/ 11 смертей/);
+  assert.doesNotMatch(documents[0].caption, /Скачать демку/);
 
   const finalState = await readState();
   assert.equal(finalState.lastShareCode, B);
   assert.equal(finalState.steam.refreshToken, 'steam-token-renewed');
-  assert.equal(finalState.google.refreshToken, 'google-rt');
   await waitFor(async () => (await fsp.readdir(path.join(tmp, 'data', 'tmp'))).length === 0, 'удаление временных файлов');
 });
 
@@ -283,43 +243,21 @@ test('ошибка Steam — одно сообщение, без повторо�
 test('/status и /check отвечают владельцу', async () => {
   await userSays('/status');
   assert.match(lastSent(), /Настройка: завершена/);
+  assert.match(lastSent(), /файлом в Telegram/);
   assert.match(lastSent(), /пт, сб, вс/);
   await userSays('/check');
   assert.match(lastSent(), /Новых матчей нет/);
 });
 
-test('загрузка большого файла частями с обрывом связи', async () => {
-  const { uploadFile, resetGoogleCacheForTests } = await import('../src/googleDrive.js');
-  resetGoogleCacheForTests();
-  const big = path.join(tmp, 'big.dem');
-  await fsp.writeFile(big, Buffer.alloc(70 * 1024 * 1024, 1));
-  let failOnce = true;
-  const inner = globalThis.fetch;
-  globalThis.fetch = async (url, opts = {}) => {
-    if (String(url).includes('/upload/session/1') && failOnce && /bytes 33554432-/.test(opts.headers?.['content-range'] || '')) {
-      failOnce = false;
-      throw new Error('ECONNRESET');
-    }
-    return inner(url, opts);
-  };
-  try {
-    const result = await uploadFile(big, 'big.dem');
-    assert.match(result.link, /drive\.google\.com/);
-    assert.equal(driveFiles.get(result.id).size, 70 * 1024 * 1024);
-  } finally {
-    globalThis.fetch = inner;
-  }
-});
-
 test('/botaccount посреди входа начинает вход заново, а не зависает', async () => {
   await userSays('/botaccount');
-  assert.match(lastSent(), /Шаг 5 из 6/);
+  assert.match(lastSent(), /Шаг 5 из 5/);
   await userSays('my_bot_acc');
   await userSays('first password');
   await waitFor(() => /Нужен код Steam Guard|Steam отправил код/.test(lastSent()), 'запрос кода');
 
   await userSays('/botaccount'); // передумали посреди входа
-  await waitFor(() => /Шаг 5 из 6/.test(lastSent()), 'снова вопрос про логин');
+  await waitFor(() => /Шаг 5 из 5/.test(lastSent()), 'снова вопрос про логин');
   await userSays('my_bot_acc');
   await userSays('second password');
   await waitFor(() => /Steam отправил код/.test(lastSent()), 'новый запрос кода');
@@ -328,4 +266,24 @@ test('/botaccount посреди входа начинает вход занов
   await waitFor(() => sent.some((t, i) => i > sent.length - 6 && /Бот-аккаунт вошёл/.test(t)), 'успешный вход');
   await waitFor(() => /Новых матчей нет|Загружено/.test(lastSent()), 'проверка после настройки');
   assert.equal((await readState()).steam.refreshToken, 'steam-token-1');
+});
+
+test('без своего сервера Bot API присылает ссылку Valve вместо файла', async () => {
+  const { config } = await import('../src/config.js');
+  config.useLocalApi = false;
+  try {
+    const D = randomCode(44);
+    matchTimes[D] = Math.floor(Date.now() / 1000) - 300;
+    steamChain = { [A]: B, [B]: C, [C]: D };
+    demoReady.add(idOf(D));
+    const before = documents.length;
+    assert.match(await runCheck(), /Загружено матчей: 1/);
+    assert.equal(documents.length, before, 'файл не отправлялся');
+    const msg = lastSent();
+    assert.match(msg, /Новый матч: de_inferno/);
+    assert.match(msg, /Скачать демку/);
+    assert.ok(msg.includes(`/730/${idOf(D)}_123.dem.bz2`), 'ссылка на демку Valve');
+  } finally {
+    config.useLocalApi = true;
+  }
 });
