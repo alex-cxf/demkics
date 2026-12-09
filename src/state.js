@@ -18,7 +18,9 @@ function emptyState() {
       refreshToken: null, // вход бот-аккаунта (пароль не храним)
     },
     tgMovedToLocal: false, // бот уже переведён на свой сервер Telegram Bot API
-    lastShareCode: null,
+    lastShareCode: null, // докуда дошли по цепочке матчей
+    lastSentCode: null, // последний матч, демка которого отправлена (для /last)
+    pending: [], // матчи в очереди: { code, firstSeenAt, reason?, playedAt?, demoUrl?, matchId? }
     processed: [],
     lastCheckAt: null,
     lastUploadAt: null,
@@ -43,6 +45,7 @@ export async function readState(file = config.stateFile) {
     ...loaded,
     steam: { ...base.steam, ...(loaded.steam || {}) },
     processed: Array.isArray(loaded.processed) ? loaded.processed : [],
+    pending: Array.isArray(loaded.pending) ? loaded.pending : [],
   };
   delete cached.google; // от старой версии с Google Диском: токены больше не нужны
   return cached;

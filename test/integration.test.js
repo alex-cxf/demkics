@@ -220,10 +220,10 @@ test('нет новых матчей — не входит в Steam и молч�
 test('демка ещё не готова — ждёт молча и забирает в следующий раз', async () => {
   steamChain = { [A]: B, [B]: C };
   const before = sent.length;
-  assert.match(await runCheck(), /Ещё 1/);
+  assert.match(await runCheck(), /Ждут: 1/);
   assert.equal(sent.length, before);
   demoReady.add(idOf(C));
-  assert.match(await runCheck(), /Загружено матчей: 1/);
+  assert.match(await runCheck(), /Прислано демок: 1/);
   assert.equal((await readState()).lastShareCode, C);
 });
 
@@ -264,7 +264,7 @@ test('/botaccount посреди входа начинает вход занов
   assert.equal(steamLogins.at(-1).password, 'second password');
   await userSays('ABC12');
   await waitFor(() => sent.some((t, i) => i > sent.length - 6 && /Бот-аккаунт вошёл/.test(t)), 'успешный вход');
-  await waitFor(() => /Новых матчей нет|Загружено/.test(lastSent()), 'проверка после настройки');
+  await waitFor(() => /Новых матчей нет|Прислано/.test(lastSent()), 'проверка после настройки');
   assert.equal((await readState()).steam.refreshToken, 'steam-token-1');
 });
 
@@ -277,7 +277,7 @@ test('без своего сервера Bot API присылает ссылку
     steamChain = { [A]: B, [B]: C, [C]: D };
     demoReady.add(idOf(D));
     const before = documents.length;
-    assert.match(await runCheck(), /Загружено матчей: 1/);
+    assert.match(await runCheck(), /Прислано демок: 1/);
     assert.equal(documents.length, before, 'файл не отправлялся');
     const msg = lastSent();
     assert.match(msg, /Новый матч: de_inferno/);
@@ -294,4 +294,33 @@ test('/last присылает демку последнего матча ещё
   await waitFor(() => /Готово/.test(lastSent()), 'ответ на /last');
   assert.equal(documents.length, before + 1);
   assert.match(documents.at(-1).name, /de_inferno/);
+});
+
+test('матч без демки не задерживает следующие; через 2 дня бот его пропускает', async () => {
+  const D = Object.keys(matchTimes).at(-1);
+  const E = randomCode(55);
+  const F = randomCode(66);
+  matchTimes[E] = Math.floor(Date.now() / 1000) - 7200;
+  matchTimes[F] = Math.floor(Date.now() / 1000) - 3600;
+  steamChain = { ...steamChain, [D]: E, [E]: F };
+  demoReady.add(idOf(F)); // E у Valve так и не появляется
+
+  const before = documents.length;
+  const reply = await runCheck();
+  assert.match(reply, /Прислано демок: 1/);
+  assert.match(reply, /Ждут: 1/);
+  assert.match(reply, /демки пока нет на сервере Valve/);
+  assert.equal(documents.length, before + 1, 'F отправлен, хотя E перед ним завис');
+  let state = await readState();
+  assert.deepEqual(state.pending.map((p) => p.code), [E]);
+  assert.equal(state.lastShareCode, F, 'цепочка идёт дальше');
+
+  // Прошло больше 2 дней — E пропускаем с сообщением и ссылкой Valve.
+  state.pending[0].firstSeenAt = Date.now() - 3 * 24 * 3600 * 1000;
+  const reply2 = await runCheck();
+  assert.match(reply2, /Новых готовых демок нет/);
+  assert.ok(sent.some((t) => /Не получилось забрать демку матча/.test(t) && /ссылка Valve/.test(t)));
+  state = await readState();
+  assert.equal(state.pending.length, 0);
+  assert.match(await runCheck(), /Новых матчей нет/, 'E больше не всплывает');
 });

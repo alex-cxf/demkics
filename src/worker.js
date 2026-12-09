@@ -14,6 +14,8 @@ import { log } from './log.js';
 const DAY = 24 * 60 * 60 * 1000;
 const REPEAT_ERROR_AFTER = 6 * 60 * 60 * 1000; // одну и ту же ошибку напоминаем не чаще раза в 6 часов
 const DEMO_KEPT_DAYS = 28; // Valve хранит ссылку на демку около месяца
+const GIVE_UP_AFTER = 2 * DAY; // если Valve так и не отдала демку за 2 дня с момента, как бот увидел матч
+const MAX_PER_CHECK = 15; // сколько матчей обрабатывать за одну проверку
 
 let running = false;
 
@@ -69,40 +71,40 @@ async function clearError(state) {
 }
 
 /** Обрабатывает один матч. Возвращает 'done' | 'retry' (попробовать в следующий раз). */
+/**
+ * Обрабатывает один матч.
+ * → { status: 'done', sent } — готово (или пропущено с сообщением);
+ *   { status: 'retry', reason, demoUrl, playedAt } — Valve пока не отдаёт демку, попробуем позже.
+ */
 async function processMatch(state, shareCode, match, { force = false } = {}) {
-  const info = summarizeMatch(match, settings(await readState()).steamId);
-  const ageMs = info.playedAt ? Date.now() - info.playedAt.getTime() : 0;
+  const info = summarizeMatch(match, settings(state).steamId);
+  const matchAgeMs = info.playedAt ? Date.now() - info.playedAt.getTime() : 0;
+  const when = info.playedAt ? formatLocalDateTime(info.playedAt, config.timeZone) : '?';
+  const wait = (reason) => ({ status: 'retry', reason, demoUrl: info.demoUrl, playedAt: info.playedAt?.getTime() ?? null, matchId: info.matchId });
 
-  if (!force && state.processed.includes(info.matchId)) return 'done';
+  if (!force && state.processed.includes(info.matchId)) return { status: 'done', sent: false };
 
   if (!info.demoUrl) {
-    if (ageMs < DAY) {
-      log.info(`Матч ${info.matchId}: ссылки на демку пока нет, попробую позже.`);
-      return 'retry';
-    }
-    await notify(`ℹ️ Для матча от ${info.playedAt ? formatLocalDateTime(info.playedAt, config.timeZone) : '?'} Valve не дала ссылку на демку — пропускаю.`);
-    state.processed.push(info.matchId);
-    return 'done';
+    log.info(`Матч ${info.matchId} (${when}): Valve пока не дала ссылку на демку.`);
+    return wait('Valve пока не дала ссылку на демку');
   }
 
   const localPath = path.join(config.tmpDir, `${info.matchId}.dem`);
   let namedPath = null;
   try {
-    log.info(`Скачиваю демку матча ${info.matchId}…`);
+    log.info(`Скачиваю демку матча ${info.matchId} (${when})…`);
     let size;
     try {
       size = await downloadDemo(info.demoUrl, localPath);
     } catch (err) {
-      if (err instanceof DemoNotFoundError) {
-        if (ageMs < DEMO_KEPT_DAYS * DAY) {
-          log.info(`Матч ${info.matchId}: демка ещё не готова на сервере Valve, попробую позже.`);
-          return 'retry';
-        }
-        await notify(`ℹ️ Демка матча от ${formatLocalDateTime(info.playedAt, config.timeZone)} уже удалена с серверов Valve — пропускаю.`);
-        state.processed.push(info.matchId);
-        return 'done';
+      if (!(err instanceof DemoNotFoundError)) throw err;
+      if (matchAgeMs > DEMO_KEPT_DAYS * DAY) {
+        await notify(`ℹ️ Демка матча от ${when} уже удалена с серверов Valve — пропускаю.`);
+        markProcessed(state, info.matchId);
+        return { status: 'done', sent: false };
       }
-      throw err;
+      log.info(`Матч ${info.matchId} (${when}): демки пока нет на сервере Valve (404).`);
+      return wait('демки пока нет на сервере Valve');
     }
 
     const mapName = info.mapFromGc || (await readMapName(localPath).catch(() => null));
@@ -120,11 +122,12 @@ async function processMatch(state, shareCode, match, { force = false } = {}) {
       await sendMessage(formatMatchMessage({ info, mapName, size, link: info.demoUrl }), chatId);
     }
 
-    if (!state.processed.includes(info.matchId)) state.processed.push(info.matchId);
+    markProcessed(state, info.matchId);
     state.lastUploadAt = Date.now();
+    state.lastSentCode = shareCode;
     await writeState(state);
     log.info(`Готово: ${fileName}`);
-    return 'done';
+    return { status: 'done', sent: true };
   } finally {
     await fsp.rm(localPath, { force: true });
     await fsp.rm(`${localPath}.part`, { force: true });
@@ -132,67 +135,128 @@ async function processMatch(state, shareCode, match, { force = false } = {}) {
   }
 }
 
-/** Возвращает короткий текст результата (для команды /check). */
+function markProcessed(state, matchId) {
+  if (!state.processed.includes(matchId)) state.processed.push(matchId);
+}
+
+function addPending(state, code) {
+  if (state.processed.includes(matchIdFromShareCode(code))) return;
+  if (state.pending.some((p) => p.code === code)) return;
+  state.pending.push({ code, firstSeenAt: Date.now() });
+}
+
+function describeWaiting(items) {
+  const lines = items.slice(0, 5).map((p) => {
+    const when = p.playedAt ? formatLocalDateTime(new Date(p.playedAt), config.timeZone) : 'дата неизвестна';
+    return `• ${when} — ${escapeHtml(p.reason || 'ещё не проверял')}`;
+  });
+  if (items.length > 5) lines.push(`• …и ещё ${items.length - 5}`);
+  return lines.join('\n');
+}
+
+/**
+ * Одна проверка. Новые матчи встают в очередь (state.pending); каждый обрабатывается сам по себе,
+ * так что матч, демку которого Valve ещё не выложила, не задерживает остальные.
+ * Возвращает короткий текст результата (для команды /check).
+ */
 export async function runCheck({ manual = false } = {}) {
   if (running) return '⏳ Проверка уже идёт, подождите.';
   running = true;
   const state = await readState();
   try {
     state.lastCheckAt = Date.now();
+    if (!Array.isArray(state.pending)) state.pending = [];
     await writeState(state);
 
     if (!isSetupComplete(state)) return '⚙️ Настройка ещё не завершена — напишите боту /start.';
     const s = settings(state);
 
-    const firstRun = !state.lastShareCode;
-    const knownCode = state.lastShareCode || s.firstShareCode;
+    // 1. Продолжаем цепочку матчей от последнего известного кода.
+    if (!state.lastShareCode) {
+      addPending(state, s.firstShareCode);
+      state.lastShareCode = s.firstShareCode;
+    }
     const newCodes = await getAllNewShareCodes({
       apiKey: s.apiKey,
       steamId: s.steamId,
       authCode: s.authCode,
-      knownCode,
+      knownCode: state.lastShareCode,
     });
-    // При первом запуске обрабатываем и матч, с которого начали.
-    const queue = (firstRun ? [s.firstShareCode, ...newCodes] : newCodes).filter(
-      (code) => !state.processed.includes(matchIdFromShareCode(code)),
-    );
-    if (firstRun && !queue.length) {
-      state.lastShareCode = newCodes.at(-1) || s.firstShareCode;
-      await writeState(state);
-    }
-    if (!queue.length) {
+    for (const code of newCodes) addPending(state, code);
+    if (newCodes.length) state.lastShareCode = newCodes.at(-1);
+    await writeState(state);
+
+    if (!state.pending.length) {
       await clearError(state);
       log.info('Новых матчей нет.');
       return '✅ Новых матчей нет.';
     }
 
-    log.info(`Новых матчей: ${queue.length}. Запрашиваю ссылки на демки…`);
-    const matches = await fetchMatches(queue, {
+    // 2. Ссылки на демки у Game Coordinator — за один вход в Steam.
+    const batch = state.pending.slice(0, MAX_PER_CHECK);
+    log.info(`Матчей в очереди: ${state.pending.length}. Запрашиваю ссылки на демки…`);
+    const matches = await fetchMatches(batch.map((p) => p.code), {
       refreshToken: s.steamRefreshToken,
       onNewRefreshToken: async (token) => {
         state.steam.refreshToken = token;
         await writeState(state);
       },
     });
+    if (!matches.size) {
+      await reportError(state, 'Game Coordinator не вернул данные матчей. Попробую при следующей проверке.');
+      return `⏳ Game Coordinator не ответил. В очереди матчей: ${state.pending.length}.`;
+    }
 
-    let done = 0;
-    for (const code of queue) {
-      const match = matches.get(code);
+    // 3. Каждый матч отдельно: готовые отправляем, остальные ждут.
+    let sent = 0;
+    let firstFailure = null;
+    for (const item of batch) {
+      const match = matches.get(item.code);
+      let result;
       if (!match) {
-        await reportError(state, 'Game Coordinator не вернул данные матча. Попробую при следующей проверке.');
-        break;
+        result = { status: 'retry', reason: 'Game Coordinator не вернул данные матча' };
+      } else {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          result = await processMatch(state, item.code, match);
+        } catch (err) {
+          result = { status: 'retry', reason: err?.message || String(err) };
+          firstFailure ??= result.reason;
+          log.error(result.reason);
+        }
+      }
+
+      if (result.status === 'done') {
+        state.pending = state.pending.filter((p) => p !== item);
+        if (result.sent) sent += 1;
+      } else {
+        Object.assign(item, {
+          reason: result.reason,
+          ...(result.demoUrl ? { demoUrl: result.demoUrl } : {}),
+          ...(result.playedAt ? { playedAt: result.playedAt } : {}),
+          ...(result.matchId ? { matchId: result.matchId } : {}),
+        });
+        if (Date.now() - item.firstSeenAt > GIVE_UP_AFTER) {
+          const when = item.playedAt ? formatLocalDateTime(new Date(item.playedAt), config.timeZone) : 'неизвестной даты';
+          const link = item.demoUrl ? `\nПопробовать вручную: <a href="${escapeHtml(item.demoUrl)}">ссылка Valve</a>` : '';
+          // eslint-disable-next-line no-await-in-loop
+          await notify(`ℹ️ Не получилось забрать демку матча от ${when}: ${escapeHtml(item.reason)}. Пропускаю его.${link}`).catch(() => {});
+          if (item.matchId) markProcessed(state, item.matchId);
+          state.pending = state.pending.filter((p) => p !== item);
+        }
       }
       // eslint-disable-next-line no-await-in-loop
-      const result = await processMatch(state, code, match);
-      if (result === 'retry') break;
-      state.lastShareCode = code;
-      // eslint-disable-next-line no-await-in-loop
       await writeState(state);
-      done += 1;
     }
-    if (done === queue.length) await clearError(state);
-    const left = queue.length - done;
-    return left ? `⏳ Загружено матчей: ${done}. Ещё ${left} — при следующей проверке.` : `✅ Загружено матчей: ${done}.`;
+
+    if (firstFailure) await reportError(state, firstFailure);
+    else await clearError(state);
+
+    const parts = [sent ? `✅ Прислано демок: ${sent}.` : '✅ Новых готовых демок нет.'];
+    if (state.pending.length) {
+      parts.push(`⏳ Ждут: ${state.pending.length}\n${describeWaiting(state.pending)}\nПопробую снова при следующей проверке.`);
+    }
+    return parts.join('\n\n');
   } catch (err) {
     const text = err?.message || String(err);
     await reportError(state, text);
@@ -203,12 +267,12 @@ export async function runCheck({ manual = false } = {}) {
   }
 }
 
-/** Ещё раз прислать демку последнего обработанного матча (команда /last). */
+/** Ещё раз прислать демку последнего отправленного матча (команда /last). */
 export async function resendLast() {
   if (running) return '⏳ Проверка уже идёт, подождите.';
   const state = await readState();
   if (!isSetupComplete(state)) return '⚙️ Настройка ещё не завершена — напишите боту /start.';
-  const code = state.lastShareCode || settings(state).firstShareCode;
+  const code = state.lastSentCode || state.lastShareCode || settings(state).firstShareCode;
   running = true;
   try {
     const matches = await fetchMatches([code], {
@@ -221,7 +285,7 @@ export async function resendLast() {
     const match = matches.get(code);
     if (!match) return '❌ Game Coordinator не вернул данные матча. Попробуйте позже.';
     const result = await processMatch(state, code, match, { force: true });
-    return result === 'done' ? '✅ Готово.' : '⏳ Демка пока недоступна на сервере Valve, попробуйте позже.';
+    return result.status === 'done' ? '✅ Готово.' : `⏳ ${escapeHtml(result.reason)}. Попробуйте позже.`;
   } catch (err) {
     return `❌ ${escapeHtml(err?.message || String(err))}`;
   } finally {
@@ -238,7 +302,8 @@ export async function statusText() {
     `Настройка: ${isSetupComplete(state) ? 'завершена' : 'не завершена (/start)'}`,
     `Последняя проверка: ${fmt(state.lastCheckAt)}`,
     `Последняя загрузка: ${fmt(state.lastUploadAt)}`,
-    `Загружено демок: ${state.processed.length}`,
+    `Прислано демок: ${state.processed.length}`,
+    ...(state.pending?.length ? [`Ждут в очереди: ${state.pending.length}\n${describeWaiting(state.pending)}`] : []),
     `Бот-аккаунт Steam: ${s.steamRefreshToken ? `вошёл${s.botUsername ? ` (${escapeHtml(s.botUsername)})` : ''}` : 'не вошёл'}`,
     `Демки: ${config.useLocalApi ? 'файлом в Telegram (свой сервер Bot API)' : 'ссылкой Valve (файлы больше 50 МБ без своего сервера Bot API не отправить)'}`,
     `Проверяю: ${describeDays(config.checkDaysRaw)}, каждые ${config.checkEveryMinutes} мин`,
